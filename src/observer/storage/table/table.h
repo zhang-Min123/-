@@ -128,7 +128,7 @@ private:
   RC set_value_to_record(char *record_data, const Value &value, const FieldMeta *field);
 
 private:
-  // RC init_record_handler(const char *base_dir);
+  RC init_record_handler(const char *base_dir);
 
 public:
   Index *find_index(const char *index_name) const;

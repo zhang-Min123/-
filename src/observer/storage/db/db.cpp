@@ -181,7 +181,7 @@ RC Db::drop_table(const char *table_name)
   // check table_name
   if (opened_tables_.count(table_name) == 0) {
     LOG_WARN("%s has been opened before.", table_name);
-    return RC::SCHEMA_TABLE_EXIST;
+    return RC::SCHEMA_TABLE_NOT_EXIST;
   }
 
   // 文件路径可以移到Table模块
