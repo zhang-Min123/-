@@ -93,6 +93,8 @@ Value &Value::operator=(Value &&other)
   return *this;
 }
 
+
+
 void Value::reset()
 {
   switch (attr_type_) {
@@ -109,6 +111,20 @@ void Value::reset()
   length_    = 0;
   own_data_  = false;
 }
+
+void Value::set_date(int year, int month, int day)
+{
+    reset();
+    attr_type_ = AttrType::DATES;
+    value_.int_value_ = year * 10000 + month * 100 + day;
+    length_ = sizeof(int);
+    printf("[DATE DEBUG] parsed year=%d month=%d day=%d\n", year, month, day);
+    printf("[DATE DEBUG] encoded int value=%d\n", year*10000 + month*100 + day);
+
+}
+
+
+
 
 void Value::set_data(char *data, int length)
 {
@@ -127,6 +143,10 @@ void Value::set_data(char *data, int length)
     case AttrType::BOOLEANS: {
       value_.bool_value_ = *(int *)data != 0;
       length_            = length;
+    } break;
+    case AttrType::DATES: {     // 新增处理 DATES
+      value_.int_value_ = *(int *)data;
+      length_ = sizeof(int);
     } break;
     default: {
       LOG_WARN("unknown data type: %d", attr_type_);
@@ -205,6 +225,9 @@ void Value::set_value(const Value &value)
     } break;
     case AttrType::BOOLEANS: {
       set_boolean(value.get_boolean());
+    } break;
+    case AttrType::DATES: {      // 新增处理 DATES
+      set_int_value(value.get_int_value());
     } break;
     default: {
       ASSERT(false, "got an invalid value type");

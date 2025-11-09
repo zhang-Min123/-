@@ -92,6 +92,9 @@ public:
   void set_data(const char *data, int length) { this->set_data(const_cast<char *>(data), length); }
   void set_value(const Value &value);
   void set_boolean(bool val);
+  void set_date(int year, int month, int day);
+  
+
 
   string to_string() const;
 
@@ -120,6 +123,20 @@ public:
   void set_empty_string(int len);
   void set_string_from_other(const Value &other);
 
+public:
+  // 返回存储的 int 值（主要用于 DATE 类型）
+  int get_int_value() const {
+      return value_.int_value_;
+  }
+
+  // 设置 int 值（仅用于 DATE 类型内部使用）
+  void set_int_value(int val) {
+      value_.int_value_ = val;
+      length_ = sizeof(int);
+      attr_type_ = AttrType::DATES;
+  }
+
+
 private:
   AttrType attr_type_ = AttrType::UNDEFINED;
   int      length_    = 0;
@@ -135,3 +152,5 @@ private:
   /// 是否申请并占有内存, 目前对于 CHARS 类型 own_data_ 为true, 其余类型 own_data_ 为false
   bool own_data_ = false;
 };
+
+
