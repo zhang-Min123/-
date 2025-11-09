@@ -37,10 +37,16 @@ See the Mulan PSL v2 for more details. */
 
 Table::~Table()
 {
-  if (lob_handler_ != nullptr) {
-    delete lob_handler_;
-    lob_handler_ = nullptr;
+  if (record_handler_ != nullptr) {
+    delete record_handler_;
+    record_handler_ = nullptr;
   }
+
+  for (vector<Index *>::iterator it = indexes_.begin(); it != indexes_.end(); ++it) {
+    Index *index = *it;
+    delete index;
+  }
+  indexes_.clear();
 }
 
 RC Table::create(Db *db, int32_t table_id, const char *path, const char *name, const char *base_dir,
@@ -97,6 +103,7 @@ RC Table::create(Db *db, int32_t table_id, const char *path, const char *name, c
   fs.close();
 
   db_       = db;
+  base_dir_ = base_dir;
 
   string             data_file = table_data_file(base_dir, name);
   BufferPoolManager &bpm       = db->buffer_pool_manager();
@@ -123,6 +130,39 @@ RC Table::create(Db *db, int32_t table_id, const char *path, const char *name, c
 
   LOG_INFO("Successfully create table %s:%s", base_dir, name);
   return rc;
+}
+
+RC Table::drop(const char *path) {
+  // 1. 删除元数据文件
+  if (::remove(path) < 0) {
+    LOG_ERROR("Failed to remove table meta file. file name=%s, errmsg=%s", path, strerror(errno));
+    return RC::INTERNAL;
+  }
+
+  // 2. >>> 关键修改：优先销毁 engine_ <<<
+  // 这会触发 ~HeapTableEngine()。此时 Buffer Pool 还在，是安全的。
+  engine_.reset();  // 如果 engine_ 是 unique_ptr
+
+  // 3. 销毁其他依赖对象
+  if (record_handler_ != nullptr) {
+    delete record_handler_;
+    record_handler_ = nullptr;
+  }
+
+  for (auto &index : indexes_) {
+    index->destroy();
+    delete index;
+  }
+  indexes_.clear();
+
+  // 4. >>> 最后再删除 Buffer Pool <<<
+  // 此时没有任何对象在使用这个 pool 了，可以安全释放。
+  string data_file = table_data_file(base_dir_.c_str(), table_meta_.name());
+  BufferPoolManager &bpm = db_->buffer_pool_manager();
+  bpm.remove_file(data_file.c_str());
+  data_buffer_pool_ = nullptr;
+
+  return RC::SUCCESS;
 }
 
 RC Table::open(Db *db, const char *meta_file, const char *base_dir)
