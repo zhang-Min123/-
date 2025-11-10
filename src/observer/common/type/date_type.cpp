@@ -58,33 +58,31 @@ RC DateType::min(const Value &left, const Value &right, Value &result) const
 
 RC DateType::set_value_from_str(Value &val, const std::string &data) const
 {
-    // 必须严格符合 YYYY-MM-DD 格式
-    if (data.size() != 10 || data[4] != '-' || data[7] != '-') {
+    int year = 0, month = 0, day = 0;
+    
+    // 核心修复：使用 sscanf 自动解析 YYYY-M-D, YYYY-MM-DD 等格式
+    if (sscanf(data.c_str(), "%d-%d-%d", &year, &month, &day) != 3) {
+        LOG_WARN("Failed to parse date string: %s. Expected format YYYY-MM-DD", data.c_str());
         return RC::INVALID_ARGUMENT;
     }
 
-    // 确保其余字符都是数字
-    for (size_t i = 0; i < data.size(); i++) {
-        if (i == 4 || i == 7) continue;
-        if (!isdigit(data[i])) {
-            return RC::INVALID_ARGUMENT;
-        }
+    // 基本的范围和边界检查 (保留你的原逻辑，但简化了)
+    if (year < 0 || month < 1 || month > 12 || day < 1) {
+        return RC::RANGE_ERROR;
     }
 
-    int year  = atoi(data.substr(0, 4).c_str());
-    int month = atoi(data.substr(5, 2).c_str());
-    int day   = atoi(data.substr(8, 2).c_str());
-
-    // 范围检查
-    if (month < 1 || month > 12) return RC::RANGE_ERROR;
-
-    int days_in_month[] = {0,31,28,31,30,31,30,31,31,30,31,30,31};
-    if ((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0))
+    // 闰年和每月天数检查
+    int days_in_month[] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    if ((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)) {
         days_in_month[2] = 29;
+    }
 
-    if (day < 1 || day > days_in_month[month]) return RC::RANGE_ERROR;
+    if (day > days_in_month[month]) {
+        LOG_WARN("Day value %d exceeds the maximum for month %d in year %d", day, month, year);
+        return RC::RANGE_ERROR;
+    }
 
-    // 转换为整数存储
+    // 编码为 YYYYMMDD 整数格式存储
     int encoded = year * 10000 + month * 100 + day;
     val.set_int_value(encoded);
 
