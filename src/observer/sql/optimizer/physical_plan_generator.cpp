@@ -123,33 +123,32 @@ RC PhysicalPlanGenerator::create_vec(LogicalOperator &logical_operator, unique_p
 RC PhysicalPlanGenerator::create_plan(TableGetLogicalOperator &table_get_oper, unique_ptr<PhysicalOperator> &oper, Session* session)
 {
   vector<unique_ptr<Expression>> &predicates = table_get_oper.predicates();
-  // 看看是否有可以用于索引查找的表达式
   Table *table = table_get_oper.table();
 
-  Index     *index      = nullptr;
+  Index *index = nullptr;
   ValueExpr *value_expr = nullptr;
+  ComparisonExpr *comp_expr = nullptr; // [新增] 用于记录触发索引的比较表达式
+
   for (auto &expr : predicates) {
     if (expr->type() == ExprType::COMPARISON) {
       auto comparison_expr = static_cast<ComparisonExpr *>(expr.get());
-      // 简单处理，就找等值查询
+      // 简单处理，只处理等值(=)和不等值(<>)查询
       if (comparison_expr->comp() != EQUAL_TO && comparison_expr->comp() != NOT_EQUAL) {
         continue;
       }
 
       unique_ptr<Expression> &left_expr  = comparison_expr->left();
       unique_ptr<Expression> &right_expr = comparison_expr->right();
-      // 左右比较的一边最少是一个值
+      
       if (left_expr->type() != ExprType::VALUE && right_expr->type() != ExprType::VALUE) {
         continue;
       }
 
       FieldExpr *field_expr = nullptr;
       if (left_expr->type() == ExprType::FIELD) {
-        ASSERT(right_expr->type() == ExprType::VALUE, "right expr should be a value expr while left is field expr");
         field_expr = static_cast<FieldExpr *>(left_expr.get());
         value_expr = static_cast<ValueExpr *>(right_expr.get());
       } else if (right_expr->type() == ExprType::FIELD) {
-        ASSERT(left_expr->type() == ExprType::VALUE, "left expr should be a value expr while right is a field expr");
         field_expr = static_cast<FieldExpr *>(right_expr.get());
         value_expr = static_cast<ValueExpr *>(left_expr.get());
       }
@@ -159,8 +158,9 @@ RC PhysicalPlanGenerator::create_plan(TableGetLogicalOperator &table_get_oper, u
       }
 
       const Field &field = field_expr->field();
-      index              = table->find_index_by_field(field.field_name());
+      index = table->find_index_by_field(field.field_name());
       if (nullptr != index) {
+        comp_expr = comparison_expr; // [新增] 找到索引时，记录下当前的比较表达式
         break;
       }
     }
@@ -168,20 +168,42 @@ RC PhysicalPlanGenerator::create_plan(TableGetLogicalOperator &table_get_oper, u
 
   if (index != nullptr) {
     ASSERT(value_expr != nullptr, "got an index but value expr is null ?");
+    ASSERT(comp_expr != nullptr, "got an index but comp expr is null ?");
 
-    const Value               &value           = value_expr->get_value();
-    IndexScanPhysicalOperator *index_scan_oper = new IndexScanPhysicalOperator(table,
-        index,
-        table_get_oper.read_write_mode(),
-        &value,
-        true /*left_inclusive*/,
-        &value,
-        true /*right_inclusive*/);
+    const Value &value = value_expr->get_value();
+    IndexScanPhysicalOperator *index_scan_oper = nullptr;
 
-    index_scan_oper->set_predicates(std::move(predicates));
-    oper = unique_ptr<PhysicalOperator>(index_scan_oper);
-    LOG_TRACE("use index scan");
-  } else {
+    // [核心修改开始] 根据比较类型决定扫描范围
+    if (comp_expr->comp() == EQUAL_TO) {
+      // 等值查询：精确扫描 [value, value]
+      index_scan_oper = new IndexScanPhysicalOperator(table,
+          index,
+          table_get_oper.read_write_mode(),
+          &value, true,  // left_inclusive = true
+          &value, true); // right_inclusive = true
+      LOG_TRACE("use index scan for EQUAL_TO");
+    } else if (comp_expr->comp() == NOT_EQUAL) {
+      // 不等查询：全索引扫描 (-∞, +∞)，依靠后续的 filter 过滤
+      index_scan_oper = new IndexScanPhysicalOperator(table,
+          index,
+          table_get_oper.read_write_mode(),
+          nullptr, false, // left bound = -∞
+          nullptr, false);// right bound = +∞
+      LOG_TRACE("use full index scan for NOT_EQUAL");
+    }
+    // [核心修改结束]
+
+    if (index_scan_oper != nullptr) {
+        index_scan_oper->set_predicates(std::move(predicates));
+        oper = unique_ptr<PhysicalOperator>(index_scan_oper);
+    } else {
+        // Fallback (理论上不会走到这里，除非有新的操作符未处理)
+        index = nullptr; 
+    }
+  }
+  
+  // 如果没有索引，或者上面的创建失败回退了
+  if (index == nullptr) {
     auto table_scan_oper = new TableScanPhysicalOperator(table, table_get_oper.read_write_mode());
     table_scan_oper->set_predicates(std::move(predicates));
     oper = unique_ptr<PhysicalOperator>(table_scan_oper);

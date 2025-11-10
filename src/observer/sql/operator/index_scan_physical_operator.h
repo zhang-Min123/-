@@ -47,7 +47,7 @@ private:
   RC filter(RowTuple &tuple, bool &result);
 
 private:
-  Trx          *trx_           = nullptr;
+  Trx           *trx_           = nullptr;
   Table        *table_         = nullptr;
   Index        *index_         = nullptr;
   ReadWriteMode mode_          = ReadWriteMode::READ_WRITE;
@@ -60,6 +60,11 @@ private:
   Value right_value_;
   bool  left_inclusive_  = false;
   bool  right_inclusive_ = false;
+
+  // >>>>> 新增：用于标记是否设置了边界 <<<<<
+  bool has_left_bound_  = false;
+  bool has_right_bound_ = false;
+  // <<<<< 新增结束 >>>>>
 
   vector<unique_ptr<Expression>> predicates_;
 };
