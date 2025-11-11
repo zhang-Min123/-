@@ -8,6 +8,7 @@
 #include "common/log/log.h"
 #include "common/lang/string.h"
 #include "sql/parser/parse_defs.h"
+#include "sql/parser/parse_defs.h"
 #include "sql/parser/yacc_sql.hpp"
 #include "sql/parser/lex_sql.h"
 #include "sql/expr/expression.h"
@@ -96,12 +97,17 @@ UnboundAggregateExpr *create_aggregate_expression(const char *aggregate_name,
         INTO
         VALUES
         FROM
+        INNER_JOIN
         WHERE
+        HAVING
         AND
         SET
         ON
         LOAD
+        ORDER
+        LIMIT
         DATA
+        ASC
         INFILE
         EXPLAIN
         STORAGE
@@ -118,6 +124,7 @@ UnboundAggregateExpr *create_aggregate_expression(const char *aggregate_name,
         LE
         GE
         NE
+
 
 /** union 中定义各种数据类型，真实生成的代码也是union类型，所以不能有非POD类型的数据 **/
 %union {
@@ -138,6 +145,9 @@ UnboundAggregateExpr *create_aggregate_expression(const char *aggregate_name,
   char *                                     cstring;
   int                                        number;
   float                                      floats;
+  std::vector<JoinSqlNode> * join_list;
+  OrderBySqlNode * order_by_node;
+  std::vector<OrderBySqlNode> * order_by_list;
 }
 
 %destructor { delete $$; } <condition>
@@ -175,6 +185,7 @@ UnboundAggregateExpr *create_aggregate_expression(const char *aggregate_name,
 %type <key_list>            primary_key
 %type <key_list>            attr_list
 %type <relation_list>       rel_list
+%type <relation_list>       opt_rel_tail
 %type <expression>          expression
 %type <expression>          aggregate_expression
 %type <expression_list>     expression_list
@@ -205,6 +216,14 @@ UnboundAggregateExpr *create_aggregate_expression(const char *aggregate_name,
 %type <sql_node>            command_wrapper
 // commands should be a list but I use a single command instead
 %type <sql_node>            commands
+%type <join_list>           join_list
+%type <condition_list>      having          // <-- 添加这一行
+%type <number>              limit           // <-- 添加这一行
+%type <order_by_list>       order_by_list   // <-- 添加这一行
+%type <order_by_list>       order_by        // <-- 添加这一行
+%type <order_by_node>       order_by_item   // <-- 添加这一行
+
+
 
 %left '+' '-'
 %left '*' '/'
@@ -484,30 +503,79 @@ update_stmt:      /*  update 语句的语法解析树*/
       }
     }
     ;
-select_stmt:        /*  select 语句的语法解析树*/
-    SELECT expression_list FROM rel_list where group_by
+select_stmt:        /* select 语句的语法解析树*/
+    SELECT expression_list FROM rel_list join_list /* allow trailing comma-separated relations after joins */ opt_rel_tail
+    where group_by having order_by limit
     {
       $$ = new ParsedSqlNode(SCF_SELECT);
-      if ($2 != nullptr) {
+if ($2 != nullptr) {
         $$->selection.expressions.swap(*$2);
         delete $2;
-      }
+}
 
+      // from
       if ($4 != nullptr) {
         $$->selection.relations.swap(*$4);
+std::reverse($$->selection.relations.begin(), $$->selection.relations.end());
         delete $4;
       }
 
+      // join
       if ($5 != nullptr) {
-        $$->selection.conditions.swap(*$5);
-        delete $5;
+        /* 由于是递归顺序解析的join，需要 reverse */
+        std::reverse($5->begin(), $5->end());
+for (auto &join : *$5) {
+          $$->selection.relations.push_back(join.relation_name);
+for (auto &condition : join.condition) {
+            $$->selection.conditions.emplace_back(std::move(condition));
+}
+        }
+        // delete $5;
+// TODO(Soulter): free test
       }
 
+      // additional relations after JOIN (mixed implicit + explicit join)
       if ($6 != nullptr) {
-        $$->selection.group_by.swap(*$6);
+        // append extra relations from trailing rel_list
+        for (auto &rel : *$6) {
+          $$->selection.relations.push_back(rel);
+        }
         delete $6;
       }
-    }
+
+      // where
+      if ($7 != nullptr) {
+        // $$->selection.conditions.swap(*$6);
+for (auto &condition : *$7) {
+          $$->selection.conditions.emplace_back(std::move(condition));
+}
+        std::reverse($$->selection.conditions.begin(), $$->selection.conditions.end());
+        delete $7;
+}
+
+      // group by
+      if ($8 != nullptr) {
+        $$->selection.group_by.swap(*$8);
+delete $8;
+      }
+
+      // having
+      if ($9 != nullptr) {
+        $$->selection.havings.swap(*$9);
+std::reverse($$->selection.havings.begin(), $$->selection.havings.end());
+        delete $9;
+      }
+
+      // order by
+      if ($10 != nullptr) {
+        $$->selection.order_by.swap(*$10);
+std::reverse($$->selection.order_by.begin(), $$->selection.order_by.end());
+        delete $10;
+      }
+
+      // limit
+      $$->selection.limit = $11;
+}
     ;
 calc_stmt:
     CALC expression_list
@@ -589,6 +657,11 @@ rel_attr:
       $$->relation_name  = $1;
       $$->attribute_name = $3;
     }
+    | ID DOT '*' {
+      $$ = new RelAttrSqlNode;
+      $$->relation_name  = $1;
+      $$->attribute_name = "*";
+    }
     ;
 
 relation:
@@ -609,6 +682,41 @@ rel_list:
       }
 
       $$->insert($$->begin(), $1);
+    }
+    ;
+    
+join_list:
+    /* empty */
+    {
+      $$ = nullptr;
+}
+    | INNER_JOIN relation ON condition_list join_list {
+      if ($5 != nullptr) {
+        $$ = $5;
+} else {
+        $$ = new std::vector<JoinSqlNode>;
+}
+
+      JoinSqlNode join1;
+      join1.relation_name = $2;
+//    delete $2;
+// reverse
+      std::reverse($4->begin(), $4->end());
+      for (auto &condition : *$4) {
+        join1.condition.emplace_back(std::move(condition));
+}
+      $$->emplace_back(std::move(join1));
+    }
+    ;
+
+opt_rel_tail:
+    /* empty */
+    {
+      $$ = nullptr;
+    }
+    | COMMA rel_list
+    {
+      $$ = $2;
     }
     ;
 
@@ -705,11 +813,102 @@ group_by:
     }
     | GROUP BY expression_list
     {
+      // $$ = $3; // 这是您原来的代码，不推荐
+
+      // 推荐使用 2024 年参考文件中的方式，可以避免内存问题：
+      $$ = new std::vector<std::unique_ptr<Expression>>;
+      $$->swap(*$3);
+      delete $3;
+    }
+    ;
+// ^^^^^^^^^^^^^^ group_by 规则到此结束 ^^^^^^^^^^^^^^
+
+having:
+    /* empty */
+    {
+      $$ = nullptr;
+    }
+    | HAVING condition_list {
+      $$ = $2;
+    }
+    ;
+
+order_by:
+    /* empty */
+    {
+      $$ = nullptr;
+    }
+    | ORDER BY order_by_list
+    {
+      $$ = new std::vector<OrderBySqlNode>;
+      $$->swap(*$3);
+      delete $3;
+    }
+    ;
+
+order_by_list:
+    order_by_item
+    {
+      $$ = new std::vector<OrderBySqlNode>;
+      $$->push_back(std::move(*$1));
+      delete $1;
+    }
+    | order_by_item COMMA order_by_list
+    {
+      $$ = $3;
+      $$->push_back(std::move(*$1));
+      delete $1;
+    }
+    ;
+
+order_by_item:
+    expression
+    {
+      $$ = new OrderBySqlNode;
+      $$->expression = std::unique_ptr<Expression>($1);
+      $$->is_desc = false;
+    }
+    |
+    expression ASC
+    {
+      $$ = new OrderBySqlNode;
+      $$->expression = std::unique_ptr<Expression>($1);
+      $$->is_desc = false;
+    }
+    | expression DESC
+    {
+      $$ = new OrderBySqlNode;
+      $$->expression = std::unique_ptr<Expression>($1);
+      $$->is_desc = true;
+    }
+    ;
+
+limit:
+    /* empty */
+    {
+      $$ = -1;
+    }
+    | LIMIT NUMBER
+    {
+      $$ = $2;
+    }
+    ;
+
+// vvvvvvvvvvvvvv 从这里删除错误位置的代码 vvvvvvvvvvvvvv
+/*
+    //  这一整块代码都应该被剪切到上面的 group_by: 标签下
+    {
+      $$ = nullptr;
+    }
+    | GROUP BY expression_list
+    {
       // group by 的表达式范围与select查询值的表达式范围是不同的，比如group by不支持 *
       // 但是这里没有处理。
       $$ = $3;
     }
     ;
+*/
+
 load_data_stmt:
     LOAD DATA INFILE SSS INTO TABLE ID fields_terminated_by enclosed_by
     {

@@ -491,3 +491,4 @@ RC PhysicalPlanGenerator::create_vec_plan(ExplainLogicalOperator &explain_oper, 
   oper = std::move(explain_physical_oper);
   return rc;
 }
+

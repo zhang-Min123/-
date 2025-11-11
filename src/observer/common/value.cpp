@@ -13,7 +13,7 @@ See the Mulan PSL v2 for more details. */
 //
 
 #include "common/value.h"
-
+#include <cmath> // <-- 添加
 #include "common/lang/comparator.h"
 #include "common/lang/exception.h"
 #include "common/lang/sstream.h"
@@ -285,7 +285,7 @@ int Value::get_int() const
       return value_.int_value_;
     }
     case AttrType::FLOATS: {
-      return (int)(value_.float_value_);
+      return (int)round(value_.float_value_); // <-- 这是新代码
     }
     case AttrType::BOOLEANS: {
       return (int)(value_.bool_value_);

@@ -75,6 +75,11 @@ struct ConditionSqlNode
   Value          right_value;    ///< right-hand side value if right_is_attr = FALSE
 };
 
+typedef struct JoinSqlNode {
+  char *relation_name;
+  std::vector<ConditionSqlNode> condition; // <-- 正确 (添加 std::vector<...>)
+} JoinSqlNode;
+
 /**
  * @brief 描述一个select语句
  * @ingroup SQLParser
@@ -85,12 +90,20 @@ struct ConditionSqlNode
  * where 条件 conditions，这里表示使用AND串联起来多个条件。正常的SQL语句会有OR，NOT等，
  * 甚至可以包含复杂的表达式。
  */
+ struct OrderBySqlNode
+{
+  std::unique_ptr<Expression> expression;
+  bool is_desc;
+};
 
 struct SelectSqlNode
 {
   vector<unique_ptr<Expression>> expressions;  ///< 查询的表达式
   vector<string>                 relations;    ///< 查询的表
   vector<ConditionSqlNode>       conditions;   ///< 查询条件，使用AND串联起来多个条件
+  std::vector<ConditionSqlNode> havings;
+  std::vector<OrderBySqlNode> order_by;
+  int limit;
   vector<unique_ptr<Expression>> group_by;     ///< group by clause
 };
 
@@ -337,3 +350,4 @@ public:
 private:
   vector<unique_ptr<ParsedSqlNode>> sql_nodes_;  ///< 这里记录SQL命令。虽然看起来支持多个，但是当前仅处理一个
 };
+

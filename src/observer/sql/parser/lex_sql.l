@@ -29,6 +29,7 @@ while (0);
 #include<stdio.h>
 #include <vector>
 
+
 /**
  * flex 代码包含三个部分，使用 %% 分隔
  * 第一个部分的代码是C代码，flex会原样复制到目标文件中
@@ -38,6 +39,7 @@ while (0);
 
 #include "sql/parser/parse_defs.h"
 #include "common/log/log.h"
+#include "sql/parser/parse_defs.h" // <-- 在这里也必须包含
 #include "yacc_sql.hpp"
 
 #ifndef register
@@ -97,6 +99,8 @@ SYNC                                    RETURN_TOKEN(SYNC);
 SELECT                                  RETURN_TOKEN(SELECT);
 CALC                                    RETURN_TOKEN(CALC);
 FROM                                    RETURN_TOKEN(FROM);
+INNER{WHITE_SPACE}+JOIN                 RETURN_TOKEN(INNER_JOIN);
+JOIN                                    RETURN_TOKEN(INNER_JOIN);
 WHERE                                   RETURN_TOKEN(WHERE);
 AND                                     RETURN_TOKEN(AND);
 INSERT                                  RETURN_TOKEN(INSERT);

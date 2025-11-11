@@ -17,6 +17,7 @@ See the Mulan PSL v2 for more details. */
 #include "common/log/log.h"
 
 #include "sql/operator/calc_logical_operator.h"
+#include "sql/operator/join_logical_operator.h" // <-- 添加这一行
 #include "sql/operator/delete_logical_operator.h"
 #include "sql/operator/explain_logical_operator.h"
 #include "sql/operator/insert_logical_operator.h"
