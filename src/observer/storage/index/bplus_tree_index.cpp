@@ -44,6 +44,45 @@ RC BplusTreeIndex::create(Table *table, const char *file_name, const IndexMeta &
   return RC::SUCCESS;
 }
 
+RC BplusTreeIndex::create(Table *table, const char *file_name, const IndexMeta &index_meta, const vector<const FieldMeta *> &field_metas)
+{
+  if (inited_) {
+    LOG_WARN("Failed to create index due to the index has been created before. file_name:%s, index:%s",
+        file_name, index_meta.name());
+    return RC::RECORD_OPENNED;
+  }
+
+  Index::init(index_meta, field_metas);
+
+  BufferPoolManager &bpm = table->db()->buffer_pool_manager();
+  
+  // 计算总键长度和字段类型
+  int total_key_len = 0;
+  vector<AttrType> attr_types;
+  vector<int> attr_lengths;
+  for (const FieldMeta *field : field_metas) {
+    total_key_len += field->len();
+    attr_types.push_back(field->type());
+    attr_lengths.push_back(field->len());
+  }
+  
+  // 对于多字段索引，使用第一个字段类型作为文件头中的类型（兼容性考虑）
+  // 实际比较时会使用所有字段类型
+  RC rc = index_handler_.create(table->db()->log_handler(), bpm, file_name, 
+      attr_types, attr_lengths, total_key_len);
+  if (RC::SUCCESS != rc) {
+    LOG_WARN("Failed to create index_handler, file_name:%s, index:%s, rc:%s",
+        file_name, index_meta.name(), strrc(rc));
+    return rc;
+  }
+
+  inited_ = true;
+  table_  = table;
+  LOG_INFO("Successfully create multi-field index, file_name:%s, index:%s, field_count:%zu",
+    file_name, index_meta.name(), field_metas.size());
+  return RC::SUCCESS;
+}
+
 RC BplusTreeIndex::open(Table *table, const char *file_name, const IndexMeta &index_meta, const FieldMeta &field_meta)
 {
   if (inited_) {
@@ -66,6 +105,40 @@ RC BplusTreeIndex::open(Table *table, const char *file_name, const IndexMeta &in
   table_  = table;
   LOG_INFO("Successfully open index, file_name:%s, index:%s, field:%s",
     file_name, index_meta.name(), index_meta.field());
+  return RC::SUCCESS;
+}
+
+RC BplusTreeIndex::open(Table *table, const char *file_name, const IndexMeta &index_meta, const vector<const FieldMeta *> &field_metas)
+{
+  if (inited_) {
+    LOG_WARN("Failed to open index due to the index has been initedd before. file_name:%s, index:%s",
+        file_name, index_meta.name());
+    return RC::RECORD_OPENNED;
+  }
+
+  Index::init(index_meta, field_metas);
+
+  BufferPoolManager &bpm = table->db()->buffer_pool_manager();
+  
+  // 从 IndexMeta 获取字段信息（因为文件已经存在，需要从元数据恢复字段类型）
+  vector<AttrType> attr_types;
+  vector<int> attr_lengths;
+  for (const FieldMeta *field : field_metas) {
+    attr_types.push_back(field->type());
+    attr_lengths.push_back(field->len());
+  }
+  
+  RC rc = index_handler_.open(table->db()->log_handler(), bpm, file_name, attr_types, attr_lengths);
+  if (RC::SUCCESS != rc) {
+    LOG_WARN("Failed to open index_handler, file_name:%s, index:%s, rc:%s",
+        file_name, index_meta.name(), strrc(rc));
+    return rc;
+  }
+
+  inited_ = true;
+  table_  = table;
+  LOG_INFO("Successfully open multi-field index, file_name:%s, index:%s, field_count:%zu",
+    file_name, index_meta.name(), field_metas.size());
   return RC::SUCCESS;
 }
 
@@ -93,12 +166,50 @@ void BplusTreeIndex::destroy()
 
 RC BplusTreeIndex::insert_entry(const char *record, const RID *rid)
 {
-  return index_handler_.insert_entry(record + field_meta_.offset(), rid);
+  // 支持多字段索引：从记录中提取所有字段的值并拼接成复合键
+  if (field_metas_.size() == 1) {
+    // 单字段索引，兼容旧逻辑
+    return index_handler_.insert_entry(record + field_meta_.offset(), rid);
+  } else {
+    // 多字段索引：拼接所有字段的值
+    int total_key_len = 0;
+    for (const FieldMeta *field : field_metas_) {
+      total_key_len += field->len();
+    }
+    
+    vector<char> composite_key(total_key_len);
+    int offset = 0;
+    for (const FieldMeta *field : field_metas_) {
+      memcpy(composite_key.data() + offset, record + field->offset(), field->len());
+      offset += field->len();
+    }
+    
+    return index_handler_.insert_entry(composite_key.data(), rid);
+  }
 }
 
 RC BplusTreeIndex::delete_entry(const char *record, const RID *rid)
 {
-  return index_handler_.delete_entry(record + field_meta_.offset(), rid);
+  // 支持多字段索引：从记录中提取所有字段的值并拼接成复合键
+  if (field_metas_.size() == 1) {
+    // 单字段索引，兼容旧逻辑
+    return index_handler_.delete_entry(record + field_meta_.offset(), rid);
+  } else {
+    // 多字段索引：拼接所有字段的值
+    int total_key_len = 0;
+    for (const FieldMeta *field : field_metas_) {
+      total_key_len += field->len();
+    }
+    
+    vector<char> composite_key(total_key_len);
+    int offset = 0;
+    for (const FieldMeta *field : field_metas_) {
+      memcpy(composite_key.data() + offset, record + field->offset(), field->len());
+      offset += field->len();
+    }
+    
+    return index_handler_.delete_entry(composite_key.data(), rid);
+  }
 }
 
 IndexScanner *BplusTreeIndex::create_scanner(

@@ -15,6 +15,10 @@ See the Mulan PSL v2 for more details. */
 #include "common/log/log.h"
 #include "sql/expr/expression.h"
 #include "session/session.h"
+#include "storage/index/index.h"
+#include "storage/index/index_meta.h"
+#include "storage/field/field_meta.h"
+#include <map>
 #include "sql/operator/aggregate_vec_physical_operator.h"
 #include "sql/operator/calc_logical_operator.h"
 #include "sql/operator/calc_physical_operator.h"
@@ -131,14 +135,14 @@ RC PhysicalPlanGenerator::create_plan(TableGetLogicalOperator &table_get_oper, u
   Table *table = table_get_oper.table();
 
   Index *index = nullptr;
-  ValueExpr *value_expr = nullptr;
-  ComparisonExpr *comp_expr = nullptr; // [新增] 用于记录触发索引的比较表达式
+  // 用于存储匹配索引字段的条件：字段名 -> (值, 比较表达式)
+  map<string, pair<Value, ComparisonExpr *>> matched_conditions;
 
+  // 第一步：找到索引（通过第一个字段）
   for (auto &expr : predicates) {
     if (expr->type() == ExprType::COMPARISON) {
       auto comparison_expr = static_cast<ComparisonExpr *>(expr.get());
       // 简单处理，只处理等值(=)和不等值(<>)查询
-      // 简单处理，就找等值查询
       if (comparison_expr->comp() != EQUAL_TO && comparison_expr->comp() != NOT_EQUAL) {
         continue;
       }
@@ -151,6 +155,7 @@ RC PhysicalPlanGenerator::create_plan(TableGetLogicalOperator &table_get_oper, u
       }
 
       FieldExpr *field_expr = nullptr;
+      ValueExpr *value_expr = nullptr;
       if (left_expr->type() == ExprType::FIELD) {
         field_expr = static_cast<FieldExpr *>(left_expr.get());
         value_expr = static_cast<ValueExpr *>(right_expr.get());
@@ -159,52 +164,220 @@ RC PhysicalPlanGenerator::create_plan(TableGetLogicalOperator &table_get_oper, u
         value_expr = static_cast<ValueExpr *>(left_expr.get());
       }
 
-      if (field_expr == nullptr) {
+      if (field_expr == nullptr || value_expr == nullptr) {
         continue;
       }
 
       const Field &field = field_expr->field();
-      index = table->find_index_by_field(field.field_name());
-      if (nullptr != index) {
-        comp_expr = comparison_expr; // [新增] 找到索引时，记录下当前的比较表达式
-        break;
+      Index *found_index = table->find_index_by_field(field.field_name());
+      if (nullptr != found_index) {
+        index = found_index;
+        break;  // 找到索引后退出，后续会检查所有 predicates
       }
     }
   }
 
+  // 第二步：如果找到了索引，检查所有 predicates，找出所有匹配该索引字段的条件
   if (index != nullptr) {
-    ASSERT(value_expr != nullptr, "got an index but value expr is null ?");
-    ASSERT(comp_expr != nullptr, "got an index but comp expr is null ?");
+    const IndexMeta &index_meta = index->index_meta();
+    const vector<string> &index_fields = index_meta.fields();
+    
+    for (auto &expr : predicates) {
+      if (expr->type() == ExprType::COMPARISON) {
+        auto comparison_expr = static_cast<ComparisonExpr *>(expr.get());
+        if (comparison_expr->comp() != EQUAL_TO && comparison_expr->comp() != NOT_EQUAL) {
+          continue;
+        }
 
-    const Value &value = value_expr->get_value();
+        unique_ptr<Expression> &left_expr  = comparison_expr->left();
+        unique_ptr<Expression> &right_expr = comparison_expr->right();
+        
+        if (left_expr->type() != ExprType::VALUE && right_expr->type() != ExprType::VALUE) {
+          continue;
+        }
+
+        FieldExpr *field_expr = nullptr;
+        ValueExpr *value_expr = nullptr;
+        if (left_expr->type() == ExprType::FIELD) {
+          field_expr = static_cast<FieldExpr *>(left_expr.get());
+          value_expr = static_cast<ValueExpr *>(right_expr.get());
+        } else if (right_expr->type() == ExprType::FIELD) {
+          field_expr = static_cast<FieldExpr *>(right_expr.get());
+          value_expr = static_cast<ValueExpr *>(left_expr.get());
+        }
+
+        if (field_expr == nullptr || value_expr == nullptr) {
+          continue;
+        }
+
+        const Field &field = field_expr->field();
+        // 检查这个字段是否在索引中
+        for (const string &idx_field : index_fields) {
+          if (idx_field == field.field_name()) {
+            matched_conditions[field.field_name()] = make_pair(value_expr->get_value(), comparison_expr);
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  if (index != nullptr && !matched_conditions.empty()) {
     IndexScanPhysicalOperator *index_scan_oper = nullptr;
 
-    // [核心修改开始] 根据比较类型决定扫描范围
-    if (comp_expr->comp() == EQUAL_TO) {
-      // 等值查询：精确扫描 [value, value]
-      index_scan_oper = new IndexScanPhysicalOperator(table,
-          index,
-          table_get_oper.read_write_mode(),
-          &value, true,  // left_inclusive = true
-          &value, true); // right_inclusive = true
-      LOG_TRACE("use index scan for EQUAL_TO");
-    } else if (comp_expr->comp() == NOT_EQUAL) {
-      // 不等查询：全索引扫描 (-∞, +∞)，依靠后续的 filter 过滤
-      index_scan_oper = new IndexScanPhysicalOperator(table,
-          index,
-          table_get_oper.read_write_mode(),
-          nullptr, false, // left bound = -∞
-          nullptr, false);// right bound = +∞
-      LOG_TRACE("use full index scan for NOT_EQUAL");
-    }
-    // [核心修改结束]
+    // 检查是否是多字段索引
+    const IndexMeta &index_meta = index->index_meta();
+    const vector<string> &index_fields = index_meta.fields();
+    bool is_multi_field = index_fields.size() > 1;
 
-    if (index_scan_oper != nullptr) {
-        index_scan_oper->set_predicates(std::move(predicates));
-        oper = unique_ptr<PhysicalOperator>(index_scan_oper);
+    // 对于多字段索引，需要构建复合键
+    Value left_key, right_key;
+    bool use_exact_match = false;  // 是否使用精确匹配（所有字段都有等值条件）
+    
+    if (is_multi_field) {
+      // 计算总键长度
+      int total_key_len = 0;
+      vector<const FieldMeta *> field_metas;
+      for (const string &field_name : index_fields) {
+        const FieldMeta *field = table->table_meta().field(field_name.c_str());
+        if (field == nullptr) {
+          LOG_WARN("Failed to find field in multi-field index. field=%s", field_name.c_str());
+          index = nullptr;
+          break;
+        }
+        total_key_len += field->len();
+        field_metas.push_back(field);
+      }
+      
+      if (index != nullptr) {
+        // 检查有多少个索引字段有等值条件
+        int matched_field_count = 0;
+        for (const string &field_name : index_fields) {
+          if (matched_conditions.find(field_name) != matched_conditions.end()) {
+            auto &cond = matched_conditions[field_name];
+            if (cond.second->comp() == EQUAL_TO) {
+              matched_field_count++;
+            }
+          }
+        }
+        
+        // 如果所有字段都有等值条件，使用精确匹配
+        use_exact_match = (matched_field_count == static_cast<int>(index_fields.size()));
+        
+        // 构建复合键
+        vector<char> key_data(total_key_len, 0);
+        int offset = 0;
+        
+        for (size_t i = 0; i < index_fields.size(); ++i) {
+          const string &field_name = index_fields[i];
+          const FieldMeta *field = field_metas[i];
+          
+          auto it = matched_conditions.find(field_name);
+          if (it != matched_conditions.end() && it->second.second->comp() == EQUAL_TO) {
+            // 有等值条件，使用该值
+            Value value_to_use = it->second.first;
+            if (value_to_use.attr_type() != field->type()) {
+              RC rc = Value::cast_to(value_to_use, field->type(), value_to_use);
+              if (rc != RC::SUCCESS) {
+                LOG_WARN("Failed to convert value type for field %s", field_name.c_str());
+                index = nullptr;
+                break;
+              }
+            }
+            int copy_len = std::min(value_to_use.length(), field->len());
+            memcpy(key_data.data() + offset, value_to_use.data(), copy_len);
+          } else {
+            // 没有等值条件，使用0填充（最小值）或0xFF填充（最大值）
+            // 对于第一个没有匹配的字段，使用0填充，后续字段也使用0填充
+          }
+          offset += field->len();
+        }
+        
+        if (index != nullptr) {
+          if (use_exact_match) {
+            // 精确匹配：所有字段都有值
+            left_key.set_type(AttrType::CHARS);
+            left_key.set_data(key_data.data(), total_key_len);
+            right_key = left_key;  // 左右边界相同
+          } else {
+            // 范围匹配：只有部分字段有值
+            // 构建左边界：有值的字段使用实际值，没有值的字段用0填充
+            vector<char> left_key_data(key_data);
+            // 构建右边界：有值的字段使用实际值，没有值的字段用0xFF填充
+            vector<char> right_key_data(key_data);
+            
+            offset = 0;
+            for (size_t i = 0; i < index_fields.size(); ++i) {
+              const string &field_name = index_fields[i];
+              const FieldMeta *field = field_metas[i];
+              
+              auto it = matched_conditions.find(field_name);
+              if (it == matched_conditions.end() || it->second.second->comp() != EQUAL_TO) {
+                // 没有等值条件，填充边界值
+                memset(left_key_data.data() + offset, 0, field->len());
+                memset(right_key_data.data() + offset, 0xFF, field->len());
+              }
+              offset += field->len();
+            }
+            
+            left_key.set_type(AttrType::CHARS);
+            left_key.set_data(left_key_data.data(), total_key_len);
+            right_key.set_type(AttrType::CHARS);
+            right_key.set_data(right_key_data.data(), total_key_len);
+          }
+        }
+      }
     } else {
-        // Fallback (理论上不会走到这里，除非有新的操作符未处理)
-        index = nullptr; 
+      // 单字段索引
+      auto it = matched_conditions.begin();
+      if (it != matched_conditions.end()) {
+        left_key = it->second.first;
+        right_key = left_key;
+        use_exact_match = true;
+      }
+    }
+
+    if (index != nullptr) {
+      // 获取第一个匹配条件的比较类型（用于判断是等值还是不等值）
+      ComparisonExpr *first_comp_expr = matched_conditions.begin()->second.second;
+      
+      // [核心修改开始] 根据比较类型决定扫描范围
+      if (first_comp_expr->comp() == EQUAL_TO) {
+        if (use_exact_match) {
+          // 精确匹配：所有索引字段都有等值条件
+          index_scan_oper = new IndexScanPhysicalOperator(table,
+              index,
+              table_get_oper.read_write_mode(),
+              &left_key, true,   // left_inclusive = true
+              &right_key, true); // right_inclusive = true
+          LOG_TRACE("use exact index scan for EQUAL_TO, multi_field=%d", is_multi_field);
+        } else {
+          // 范围匹配：只有部分字段有等值条件
+          index_scan_oper = new IndexScanPhysicalOperator(table,
+              index,
+              table_get_oper.read_write_mode(),
+              &left_key, true,   // left_inclusive = true
+              &right_key, true); // right_inclusive = true
+          LOG_TRACE("use range index scan for EQUAL_TO on multi-field index");
+        }
+      } else if (first_comp_expr->comp() == NOT_EQUAL) {
+        // 不等查询：全索引扫描 (-∞, +∞)，依靠后续的 filter 过滤
+        index_scan_oper = new IndexScanPhysicalOperator(table,
+            index,
+            table_get_oper.read_write_mode(),
+            nullptr, false, // left bound = -∞
+            nullptr, false);// right bound = +∞
+        LOG_TRACE("use full index scan for NOT_EQUAL");
+      }
+      // [核心修改结束]
+
+      if (index_scan_oper != nullptr) {
+          index_scan_oper->set_predicates(std::move(predicates));
+          oper = unique_ptr<PhysicalOperator>(index_scan_oper);
+      } else {
+          // Fallback (理论上不会走到这里，除非有新的操作符未处理)
+          index = nullptr; 
+      }
     }
   }
   

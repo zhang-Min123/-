@@ -49,6 +49,13 @@ RC PredicatePhysicalOperator::next()
     Value value;
     rc = expression_->get_value(*tuple, value);
     if (rc != RC::SUCCESS) {
+      // 对于类型不匹配等错误，跳过当前行（相当于返回false）
+      // 这样可以优雅地处理类型不匹配的情况，而不是直接关闭连接
+      if (rc == RC::SCHEMA_FIELD_TYPE_MISMATCH) {
+        LOG_TRACE("type mismatch in predicate evaluation, skip this row");
+        continue;
+      }
+      // 对于其他错误（如INTERNAL），返回错误
       return rc;
     }
 

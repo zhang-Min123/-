@@ -32,5 +32,14 @@ RC CreateIndexExecutor::execute(SQLStageEvent *sql_event)
 
   Trx   *trx   = session->current_trx();
   Table *table = create_index_stmt->table();
-  return table->create_index(trx, create_index_stmt->field_meta(), create_index_stmt->index_name().c_str());
+  const vector<const FieldMeta *> &field_metas = create_index_stmt->field_metas();
+  
+  // 支持多字段索引
+  if (field_metas.size() == 1) {
+    // 单字段索引，兼容旧接口
+    return table->create_index(trx, field_metas[0], create_index_stmt->index_name().c_str());
+  } else {
+    // 多字段索引，需要扩展 Table::create_index 接口
+    return table->create_index(trx, field_metas, create_index_stmt->index_name().c_str());
+  }
 }

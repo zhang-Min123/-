@@ -904,6 +904,111 @@ RC BplusTreeHandler::create(LogHandler &log_handler,
   return RC::SUCCESS;
 }
 
+RC BplusTreeHandler::create(LogHandler &log_handler,
+                            BufferPoolManager &bpm,
+                            const char *file_name,
+                            const vector<AttrType> &attr_types,
+                            const vector<int> &attr_lengths,
+                            int total_attr_length,
+                            int internal_max_size,
+                            int leaf_max_size)
+{
+  RC rc = bpm.create_file(file_name);
+  if (OB_FAIL(rc)) {
+    LOG_WARN("Failed to create file. file name=%s, rc=%d:%s", file_name, rc, strrc(rc));
+    return rc;
+  }
+  LOG_INFO("Successfully create index file:%s", file_name);
+
+  DiskBufferPool *bp = nullptr;
+  rc = bpm.open_file(log_handler, file_name, bp);
+  if (OB_FAIL(rc)) {
+    LOG_WARN("Failed to open file. file name=%s, rc=%d:%s", file_name, rc, strrc(rc));
+    return rc;
+  }
+  LOG_INFO("Successfully open index file %s.", file_name);
+
+  rc = this->create(log_handler, *bp, attr_types, attr_lengths, total_attr_length, internal_max_size, leaf_max_size);
+  if (OB_FAIL(rc)) {
+    bpm.close_file(file_name);
+    return rc;
+  }
+
+  LOG_INFO("Successfully create multi-field index file %s.", file_name);
+  return rc;
+}
+
+RC BplusTreeHandler::create(LogHandler &log_handler,
+            DiskBufferPool &buffer_pool,
+            const vector<AttrType> &attr_types,
+            const vector<int> &attr_lengths,
+            int total_attr_length,
+            int internal_max_size,
+            int leaf_max_size)
+{
+  if (internal_max_size < 0) {
+    internal_max_size = calc_internal_page_capacity(total_attr_length);
+  }
+  if (leaf_max_size < 0) {
+    leaf_max_size = calc_leaf_page_capacity(total_attr_length);
+  }
+
+  log_handler_      = &log_handler;
+  disk_buffer_pool_ = &buffer_pool;
+
+  RC rc = RC::SUCCESS;
+  BplusTreeMiniTransaction mtr(*this, &rc);
+
+  Frame *header_frame = nullptr;
+  rc = mtr.latch_memo().allocate_page(header_frame);
+  if (OB_FAIL(rc)) {
+    LOG_WARN("failed to allocate header page for bplus tree. rc=%d:%s", rc, strrc(rc));
+    return rc;
+  }
+
+  if (header_frame->page_num() != FIRST_INDEX_PAGE) {
+    LOG_WARN("header page num should be %d but got %d. is it a new file",
+             FIRST_INDEX_PAGE, header_frame->page_num());
+    return RC::INTERNAL;
+  }
+
+  char            *pdata         = header_frame->data();
+  IndexFileHeader *file_header   = (IndexFileHeader *)pdata;
+  file_header->attr_length       = total_attr_length;  // 存储总长度
+  file_header->key_length        = total_attr_length + sizeof(RID);
+  file_header->attr_type         = attr_types.empty() ? AttrType::UNDEFINED : attr_types[0];  // 存储第一个字段类型（兼容性）
+  file_header->internal_max_size = internal_max_size;
+  file_header->leaf_max_size     = leaf_max_size;
+  file_header->root_page         = BP_INVALID_PAGE_NUM;
+
+  header_frame->mark_dirty();
+  memcpy(&file_header_, pdata, sizeof(file_header_));
+  header_dirty_ = false;
+
+  mem_pool_item_ = make_unique<common::MemPoolItem>("b+tree");
+  if (mem_pool_item_->init(file_header->key_length) < 0) {
+    LOG_WARN("Failed to init memory pool for index");
+    close();
+    return RC::NOMEM;
+  }
+
+  // 使用多字段类型初始化比较器
+  key_comparator_.init(attr_types, attr_lengths);
+  // key_printer 暂时使用第一个字段类型（主要用于调试）
+  if (!attr_types.empty()) {
+    key_printer_.init(attr_types[0], total_attr_length);
+  }
+
+  rc = this->sync();
+  if (OB_FAIL(rc)) {
+    LOG_WARN("failed to sync index header. rc=%d:%s", rc, strrc(rc));
+    return rc;
+  }
+
+  LOG_INFO("Successfully create multi-field index with %zu fields", attr_types.size());
+  return RC::SUCCESS;
+}
+
 RC BplusTreeHandler::open(LogHandler &log_handler, BufferPoolManager &bpm, const char *file_name)
 {
   if (disk_buffer_pool_ != nullptr) {
@@ -961,6 +1066,69 @@ RC BplusTreeHandler::open(LogHandler &log_handler, DiskBufferPool &buffer_pool)
   key_comparator_.init(file_header_.attr_type, file_header_.attr_length);
   key_printer_.init(file_header_.attr_type, file_header_.attr_length);
   LOG_INFO("Successfully open index");
+  return RC::SUCCESS;
+}
+
+RC BplusTreeHandler::open(LogHandler &log_handler, BufferPoolManager &bpm, const char *file_name,
+    const vector<AttrType> &attr_types, const vector<int> &attr_lengths)
+{
+  if (disk_buffer_pool_ != nullptr) {
+    LOG_WARN("%s has been opened before index.open.", file_name);
+    return RC::RECORD_OPENNED;
+  }
+
+  DiskBufferPool *disk_buffer_pool = nullptr;
+  RC rc = bpm.open_file(log_handler, file_name, disk_buffer_pool);
+  if (OB_FAIL(rc)) {
+    LOG_WARN("Failed to open file name=%s, rc=%d:%s", file_name, rc, strrc(rc));
+    return rc;
+  }
+
+  rc = this->open(log_handler, *disk_buffer_pool, attr_types, attr_lengths);
+  if (OB_SUCC(rc)) {
+    LOG_INFO("open multi-field b+tree success. filename=%s", file_name);
+  }
+  return rc;
+}
+
+RC BplusTreeHandler::open(LogHandler &log_handler, DiskBufferPool &buffer_pool,
+    const vector<AttrType> &attr_types, const vector<int> &attr_lengths)
+{
+  if (disk_buffer_pool_ != nullptr) {
+    LOG_WARN("b+tree has been opened before index.open.");
+    return RC::RECORD_OPENNED;
+  }
+
+  RC rc = RC::SUCCESS;
+  Frame *frame = nullptr;
+  rc = buffer_pool.get_this_page(FIRST_INDEX_PAGE, &frame);
+  if (OB_FAIL(rc)) {
+    LOG_WARN("Failed to get first page, rc=%d:%s", rc, strrc(rc));
+    return rc;
+  }
+
+  char *pdata = frame->data();
+  memcpy(&file_header_, pdata, sizeof(IndexFileHeader));
+  header_dirty_     = false;
+  disk_buffer_pool_ = &buffer_pool;
+  log_handler_      = &log_handler;
+
+  mem_pool_item_ = make_unique<common::MemPoolItem>("b+tree");
+  if (mem_pool_item_->init(file_header_.key_length) < 0) {
+    LOG_WARN("Failed to init memory pool for index");
+    close();
+    return RC::NOMEM;
+  }
+
+  // 使用多字段类型初始化比较器（从参数传入，因为文件头只存储总长度）
+  key_comparator_.init(attr_types, attr_lengths);
+  // key_printer 使用第一个字段类型
+  if (!attr_types.empty()) {
+    key_printer_.init(attr_types[0], file_header_.attr_length);
+  }
+
+  buffer_pool.unpin_page(frame);
+  LOG_INFO("Successfully open multi-field index with %zu fields", attr_types.size());
   return RC::SUCCESS;
 }
 

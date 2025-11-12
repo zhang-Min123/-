@@ -59,6 +59,9 @@ RC NestedLoopJoinPhysicalOperator::next()
       } else {
         return rc;
       }
+    } else {
+      // 成功获取到右表的tuple，返回SUCCESS
+      return RC::SUCCESS;
     }
   }
   return rc;

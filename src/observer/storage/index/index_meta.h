@@ -28,6 +28,7 @@ class Value;
  * @brief 描述一个索引
  * @ingroup Index
  * @details 一个索引包含了表的哪些字段，索引的名称等。
+ * 支持多字段索引，一个索引可以包含多个字段。
  * 如果以后实现了多种类型的索引，还需要记录索引的类型，对应类型的一些元数据等
  */
 class IndexMeta
@@ -36,10 +37,13 @@ public:
   IndexMeta() = default;
 
   RC init(const char *name, const FieldMeta &field);
+  RC init(const char *name, const vector<const FieldMeta *> &fields);
 
 public:
   const char *name() const;
-  const char *field() const;
+  const char *field() const;  // 兼容单字段索引，返回第一个字段名
+  const vector<string> &fields() const { return fields_; }
+  size_t field_num() const { return fields_.size(); }
 
   void desc(ostream &os) const;
 
@@ -48,6 +52,7 @@ public:
   static RC from_json(const TableMeta &table, const Json::Value &json_value, IndexMeta &index);
 
 protected:
-  string name_;   // index's name
-  string field_;  // field's name
+  string name_;          // index's name
+  string field_;         // 兼容单字段索引，存储第一个字段名
+  vector<string> fields_;  // 所有字段名（支持多字段）
 };
