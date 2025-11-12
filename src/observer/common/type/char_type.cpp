@@ -35,8 +35,18 @@ RC CharType::cast_to(const Value &val, AttrType type, Value &result) const
       return DateType().set_value_from_str(result, val.value_.pointer_value_);
     case AttrType::INTS: {
       // 尝试将字符串转换为整数
+      // 使用 stol 的第二个参数来检查是否完全转换
+      // 如果字符串以数字开头，即使后面有非数字字符，也会转换前面的数字部分
       try {
-        int int_val = (int)(stol(val.value_.pointer_value_));
+        size_t idx = 0;
+        long long_val = stol(val.value_.pointer_value_, &idx);
+        // 如果没有任何字符被转换，或者第一个字符不是数字，则转换失败
+        if (idx == 0) {
+          LOG_WARN("failed to convert string to int. s=%s, no valid number found", val.value_.pointer_value_);
+          return RC::SCHEMA_FIELD_TYPE_MISMATCH;
+        }
+        // 允许部分转换（如 "16a" -> 16），这是 MySQL 兼容的行为
+        int int_val = (int)(long_val);
         result.set_int(int_val);
         return RC::SUCCESS;
       } catch (exception const &ex) {
@@ -46,8 +56,17 @@ RC CharType::cast_to(const Value &val, AttrType type, Value &result) const
     }
     case AttrType::FLOATS: {
       // 尝试将字符串转换为浮点数
+      // 使用 stof 的第二个参数来检查是否完全转换
+      // 如果字符串以数字开头，即使后面有非数字字符，也会转换前面的数字部分
       try {
-        float float_val = stof(val.value_.pointer_value_);
+        size_t idx = 0;
+        float float_val = stof(val.value_.pointer_value_, &idx);
+        // 如果没有任何字符被转换，或者第一个字符不是数字，则转换失败
+        if (idx == 0) {
+          LOG_WARN("failed to convert string to float. s=%s, no valid number found", val.value_.pointer_value_);
+          return RC::SCHEMA_FIELD_TYPE_MISMATCH;
+        }
+        // 允许部分转换（如 "16.5a" -> 16.5），这是 MySQL 兼容的行为
         result.set_float(float_val);
         return RC::SUCCESS;
       } catch (exception const &ex) {
