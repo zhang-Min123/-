@@ -31,8 +31,32 @@ RC CharType::set_value_from_str(Value &val, const string &data) const
 RC CharType::cast_to(const Value &val, AttrType type, Value &result) const
 {
   switch (type) {
-    case AttrType::DATES: return DateType().set_value_from_str(result, val.value_.pointer_value_);
-    default: return RC::UNIMPLEMENTED;
+    case AttrType::DATES: 
+      return DateType().set_value_from_str(result, val.value_.pointer_value_);
+    case AttrType::INTS: {
+      // 尝试将字符串转换为整数
+      try {
+        int int_val = (int)(stol(val.value_.pointer_value_));
+        result.set_int(int_val);
+        return RC::SUCCESS;
+      } catch (exception const &ex) {
+        LOG_WARN("failed to convert string to int. s=%s, ex=%s", val.value_.pointer_value_, ex.what());
+        return RC::SCHEMA_FIELD_TYPE_MISMATCH;
+      }
+    }
+    case AttrType::FLOATS: {
+      // 尝试将字符串转换为浮点数
+      try {
+        float float_val = stof(val.value_.pointer_value_);
+        result.set_float(float_val);
+        return RC::SUCCESS;
+      } catch (exception const &ex) {
+        LOG_WARN("failed to convert string to float. s=%s, ex=%s", val.value_.pointer_value_, ex.what());
+        return RC::SCHEMA_FIELD_TYPE_MISMATCH;
+      }
+    }
+    default: 
+      return RC::UNIMPLEMENTED;
   }
   return RC::SUCCESS;
 }
@@ -42,8 +66,12 @@ int CharType::cast_cost(AttrType type)
   if (type == AttrType::CHARS) {
     return 0;
   }
-  if (type == AttrType::DATES){
+  if (type == AttrType::DATES) {
     return 1;
+  }
+  // 支持字符串到数字的转换
+  if (type == AttrType::INTS || type == AttrType::FLOATS) {
+    return 2;  // 设置一个合理的转换成本
   }
   return INT32_MAX;
 }

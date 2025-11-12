@@ -142,8 +142,104 @@ ComparisonExpr::~ComparisonExpr() {}
 RC ComparisonExpr::compare_value(const Value &left, const Value &right, bool &result) const
 {
   RC  rc         = RC::SUCCESS;
-  int cmp_result = left.compare(right);
-  result         = false;
+  int cmp_result = INT32_MAX;
+  
+  // 如果类型相同，直接比较
+  if (left.attr_type() == right.attr_type()) {
+    cmp_result = left.compare(right);
+  } else {
+    // 类型不同，尝试进行类型转换
+    Value left_converted, right_converted;
+    bool converted = false;
+    
+    // 情况1: 字符串与数字比较 - 将字符串转换为数字
+    if (left.attr_type() == AttrType::CHARS && 
+        (right.attr_type() == AttrType::INTS || right.attr_type() == AttrType::FLOATS)) {
+      // 尝试将字符串转换为数字
+      if (right.attr_type() == AttrType::FLOATS) {
+        float float_val = left.get_float();
+        left_converted.set_float(float_val);
+        right_converted = right;
+        converted = true;
+      } else {
+        // 如果右侧是整数，尝试转换为整数
+        int int_val = left.get_int();
+        left_converted.set_int(int_val);
+        right_converted = right;
+        converted = true;
+      }
+    } else if (right.attr_type() == AttrType::CHARS && 
+               (left.attr_type() == AttrType::INTS || left.attr_type() == AttrType::FLOATS)) {
+      // 右侧是字符串，左侧是数字
+      if (left.attr_type() == AttrType::FLOATS) {
+        float float_val = right.get_float();
+        right_converted.set_float(float_val);
+        left_converted = left;
+        converted = true;
+      } else {
+        // 如果左侧是整数，尝试转换为整数
+        int int_val = right.get_int();
+        right_converted.set_int(int_val);
+        left_converted = left;
+        converted = true;
+      }
+    } else if (left.attr_type() == AttrType::INTS && right.attr_type() == AttrType::FLOATS) {
+      // 整数与浮点数比较 - 将整数转换为浮点数
+      left_converted.set_float(left.get_float());
+      right_converted = right;
+      converted = true;
+    } else if (left.attr_type() == AttrType::FLOATS && right.attr_type() == AttrType::INTS) {
+      // 浮点数与整数比较 - 将整数转换为浮点数
+      right_converted.set_float(right.get_float());
+      left_converted = left;
+      converted = true;
+    } else {
+      // 尝试使用 cast_to 进行转换
+      // 优先尝试将右侧转换为左侧的类型
+      rc = Value::cast_to(right, left.attr_type(), right_converted);
+      if (rc == RC::SUCCESS) {
+        left_converted = left;
+        converted = true;
+      } else {
+        // 如果失败，尝试将左侧转换为右侧的类型
+        rc = Value::cast_to(left, right.attr_type(), left_converted);
+        if (rc == RC::SUCCESS) {
+          right_converted = right;
+          converted = true;
+        } else {
+          LOG_WARN("cannot convert types for comparison: left=%d, right=%d", 
+                   left.attr_type(), right.attr_type());
+          rc = RC::SCHEMA_FIELD_TYPE_MISMATCH;
+          return rc;
+        }
+      }
+    }
+    
+    if (converted) {
+      // 确保转换后的类型匹配
+      if (left_converted.attr_type() != right_converted.attr_type()) {
+        LOG_WARN("converted types still mismatch: left=%d, right=%d", 
+                 left_converted.attr_type(), right_converted.attr_type());
+        rc = RC::SCHEMA_FIELD_TYPE_MISMATCH;
+        return rc;
+      }
+      cmp_result = left_converted.compare(right_converted);
+    } else {
+      LOG_WARN("failed to convert types for comparison");
+      rc = RC::SCHEMA_FIELD_TYPE_MISMATCH;
+      return rc;
+    }
+  }
+  
+  // 如果比较结果是 INT32_MAX，表示比较失败
+  if (cmp_result == INT32_MAX) {
+    LOG_WARN("comparison failed, types may be incompatible. left_type=%d, right_type=%d", 
+             left.attr_type(), right.attr_type());
+    rc = RC::SCHEMA_FIELD_TYPE_MISMATCH;
+    return rc;
+  }
+  
+  result = false;
   switch (comp_) {
     case EQUAL_TO: {
       result = (0 == cmp_result);
@@ -234,15 +330,37 @@ RC ComparisonExpr::eval(Chunk &chunk, vector<uint8_t> &select)
     LOG_WARN("failed to get value of right expression. rc=%s", strrc(rc));
     return rc;
   }
-  if (left_column.attr_type() != right_column.attr_type()) {
-    LOG_WARN("cannot compare columns with different types");
-    return RC::INTERNAL;
-  }
-  if (left_column.attr_type() == AttrType::INTS) {
-    rc = compare_column<int>(left_column, right_column, select);
-  } else if (left_column.attr_type() == AttrType::FLOATS) {
-    rc = compare_column<float>(left_column, right_column, select);
-  } else if (left_column.attr_type() == AttrType::CHARS) {
+  
+  // 如果类型相同，可以使用优化的比较方法
+  if (left_column.attr_type() == right_column.attr_type()) {
+    if (left_column.attr_type() == AttrType::INTS) {
+      rc = compare_column<int>(left_column, right_column, select);
+    } else if (left_column.attr_type() == AttrType::FLOATS) {
+      rc = compare_column<float>(left_column, right_column, select);
+    } else if (left_column.attr_type() == AttrType::CHARS) {
+      int rows = 0;
+      if (left_column.column_type() == Column::Type::CONSTANT_COLUMN) {
+        rows = right_column.count();
+      } else {
+        rows = left_column.count();
+      }
+      for (int i = 0; i < rows; ++i) {
+        Value left_val = left_column.get_value(i);
+        Value right_val = right_column.get_value(i);
+        bool        result   = false;
+        rc                   = compare_value(left_val, right_val, result);
+        if (rc != RC::SUCCESS) {
+          LOG_WARN("failed to compare tuple cells. rc=%s", strrc(rc));
+          return rc;
+        }
+        select[i] &= result ? 1 : 0;
+      }
+    } else {
+      LOG_WARN("unsupported data type %d", left_column.attr_type());
+      return RC::INTERNAL;
+    }
+  } else {
+    // 类型不同，使用 compare_value 进行类型转换和比较
     int rows = 0;
     if (left_column.column_type() == Column::Type::CONSTANT_COLUMN) {
       rows = right_column.count();
@@ -252,18 +370,14 @@ RC ComparisonExpr::eval(Chunk &chunk, vector<uint8_t> &select)
     for (int i = 0; i < rows; ++i) {
       Value left_val = left_column.get_value(i);
       Value right_val = right_column.get_value(i);
-      bool        result   = false;
-      rc                   = compare_value(left_val, right_val, result);
+      bool result = false;
+      rc = compare_value(left_val, right_val, result);
       if (rc != RC::SUCCESS) {
         LOG_WARN("failed to compare tuple cells. rc=%s", strrc(rc));
         return rc;
       }
       select[i] &= result ? 1 : 0;
     }
-
-  } else {
-    LOG_WARN("unsupported data type %d", left_column.attr_type());
-    return RC::INTERNAL;
   }
   return rc;
 }
