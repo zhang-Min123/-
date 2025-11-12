@@ -813,18 +813,15 @@ group_by:
     }
     | GROUP BY expression_list
     {
-<<<<<<< HEAD
       // $$ = $3; // 这是您原来的代码，不推荐
 
       // 推荐使用 2024 年参考文件中的方式，可以避免内存问题：
       $$ = new std::vector<std::unique_ptr<Expression>>;
       $$->swap(*$3);
       delete $3;
-=======
       // group by 的表达式范围与select查询值的表达式范围是不同的，比如group by不支持 *
       // 但是这里没有处理。
-      $$ = $3;
->>>>>>> origin/main
+      //$$ = $3;
     }
     ;
 // ^^^^^^^^^^^^^^ group_by 规则到此结束 ^^^^^^^^^^^^^^

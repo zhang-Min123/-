@@ -37,7 +37,6 @@ See the Mulan PSL v2 for more details. */
 
 Table::~Table()
 {
-<<<<<<< HEAD
   if (record_handler_ != nullptr) {
     delete record_handler_;
     record_handler_ = nullptr;
@@ -48,12 +47,10 @@ Table::~Table()
     delete index;
   }
   indexes_.clear();
-=======
   if (lob_handler_ != nullptr) {
     delete lob_handler_;
     lob_handler_ = nullptr;
   }
->>>>>>> origin/main
 }
 
 RC Table::create(Db *db, int32_t table_id, const char *path, const char *name, const char *base_dir,

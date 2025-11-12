@@ -172,6 +172,21 @@ RC MvccTrx::delete_record(Table *table, Record &record)
   return RC::SUCCESS;
 }
 
+RC MvccTrx::update_record(Table *table, Record &old_record, Record &new_record)
+{
+  // 先做可见性与并发控制由 delete_record 内部处理
+  RC rc = delete_record(table, old_record);
+  if (rc == RC::RECORD_INVISIBLE) {
+    return rc;
+  }
+  if (OB_FAIL(rc)) {
+    return rc;
+  }
+  // 再插入新版本
+  rc = insert_record(table, new_record);
+  return rc;
+}
+
 RC MvccTrx::visit_record(Table *table, Record &record, ReadWriteMode mode)
 {
   Field begin_field;
