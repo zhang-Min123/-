@@ -14,6 +14,7 @@ See the Mulan PSL v2 for more details. */
 #include "common/type/integer_type.h"
 #include "common/value.h"
 #include "storage/common/column.h"
+#include <limits>
 
 int IntegerType::compare(const Value &left, const Value &right) const
 {
@@ -66,6 +67,22 @@ RC IntegerType::subtract(const Value &left, const Value &right, Value &result) c
 RC IntegerType::multiply(const Value &left, const Value &right, Value &result) const
 {
   result.set_int(left.get_int() * right.get_int());
+  return RC::SUCCESS;
+}
+
+RC IntegerType::divide(const Value &left, const Value &right, Value &result) const
+{
+  int right_val = right.get_int();
+  if (right_val == 0) {
+    // Division by zero: return NULL (convert to float NaN for NULL representation)
+    // Note: We need to change result type to FLOATS to store NaN
+    // But this method is called from Value::divide which expects result type to match
+    // So we'll set it as float NaN, and the caller should handle the type mismatch
+    result.set_float(numeric_limits<float>::quiet_NaN());
+    return RC::SUCCESS;
+  }
+  // Integer division: truncate towards zero (like C++ integer division)
+  result.set_int(left.get_int() / right_val);
   return RC::SUCCESS;
 }
 

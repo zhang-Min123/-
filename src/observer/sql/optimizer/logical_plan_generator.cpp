@@ -108,9 +108,51 @@ RC LogicalPlanGenerator::create_plan(SelectStmt *select_stmt, unique_ptr<Logical
     return rc;
   }
 
-  const vector<Table *> &tables = select_stmt->tables();
-  for (Table *table : tables) {
+  // Handle expression conditions
+  vector<unique_ptr<Expression>> &expression_conditions = select_stmt->expression_conditions();
+  if (!expression_conditions.empty()) {
+    vector<unique_ptr<Expression>> cmp_exprs;
+    
+    // If there's already a predicate_oper, extract its expressions
+    if (predicate_oper) {
+      vector<unique_ptr<Expression>> &existing_exprs = predicate_oper->expressions();
+      if (!existing_exprs.empty() && existing_exprs[0]->type() == ExprType::CONJUNCTION) {
+        ConjunctionExpr *conj_expr = static_cast<ConjunctionExpr *>(existing_exprs[0].get());
+        for (auto &expr : conj_expr->children()) {
+          cmp_exprs.emplace_back(expr->copy());
+        }
+      } else {
+        // Single expression, not a conjunction
+        for (auto &expr : existing_exprs) {
+          cmp_exprs.emplace_back(expr->copy());
+        }
+      }
+    }
+    
+    // Add expression conditions
+    for (auto &expr : expression_conditions) {
+      cmp_exprs.emplace_back(expr->copy());
+    }
+    
+    // Create new predicate operator with all conditions
+    if (!cmp_exprs.empty()) {
+      unique_ptr<ConjunctionExpr> conjunction_expr(new ConjunctionExpr(ConjunctionExpr::Type::AND, cmp_exprs));
+      predicate_oper = unique_ptr<PredicateLogicalOperator>(new PredicateLogicalOperator(std::move(conjunction_expr)));
+    }
+  }
 
+  const vector<Table *> &tables = select_stmt->tables();
+  if (tables.empty()) {
+    // No FROM clause: create a CalcLogicalOperator to evaluate expressions directly
+    vector<unique_ptr<Expression>> expressions_copy;
+    for (auto &expr : select_stmt->query_expressions()) {
+      expressions_copy.emplace_back(expr->copy());
+    }
+    logical_operator = make_unique<CalcLogicalOperator>(std::move(expressions_copy));
+    return RC::SUCCESS;
+  }
+  
+  for (Table *table : tables) {
     unique_ptr<LogicalOperator> table_get_oper(new TableGetLogicalOperator(table, ReadWriteMode::READ_ONLY));
     if (table_oper == nullptr) {
       table_oper = std::move(table_get_oper);
@@ -161,6 +203,12 @@ RC LogicalPlanGenerator::create_plan(FilterStmt *filter_stmt, unique_ptr<Logical
 {
   RC                                  rc = RC::SUCCESS;
   vector<unique_ptr<Expression>> cmp_exprs;
+  
+  if (filter_stmt == nullptr) {
+    logical_operator = nullptr;
+    return RC::SUCCESS;
+  }
+  
   const vector<FilterUnit *>    &filter_units = filter_stmt->filter_units();
   for (const FilterUnit *filter_unit : filter_units) {
     const FilterObj &filter_obj_left  = filter_unit->left();

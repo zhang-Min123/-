@@ -15,6 +15,8 @@ See the Mulan PSL v2 for more details. */
 #include "sql/expr/expression.h"
 #include "sql/expr/tuple.h"
 #include "sql/expr/arithmetic_operator.hpp"
+#include <cmath>
+#include <limits>
 
 using namespace std;
 
@@ -346,9 +348,12 @@ AttrType ArithmeticExpr::value_type() const
     return left_->value_type();
   }
 
+  // For integer operations, if both operands are integers, result is integer
+  // Exception: division always returns float (but we'll handle integer division specially)
   if ((left_->value_type() == AttrType::INTS) &&
-   (right_->value_type() == AttrType::INTS) &&
-      arithmetic_type_ != Type::DIV) {
+      (right_->value_type() == AttrType::INTS)) {
+    // For division, MySQL returns integer if both operands are integers
+    // For other operations, return integer
     return AttrType::INTS;
   }
 
@@ -376,7 +381,26 @@ RC ArithmeticExpr::calc_value(const Value &left_value, const Value &right_value,
     } break;
 
     case Type::DIV: {
-      Value::divide(left_value, right_value, value);
+      // Check for division by zero before calling divide
+      bool is_zero = false;
+      if (right_value.attr_type() == AttrType::INTS) {
+        is_zero = (right_value.get_int() == 0);
+      } else if (right_value.attr_type() == AttrType::FLOATS) {
+        float right_float = right_value.get_float();
+        is_zero = (right_float > -1e-6 && right_float < 1e-6);
+      }
+      
+      if (is_zero) {
+        // Division by zero: return NULL (as float NaN)
+        value.set_type(AttrType::FLOATS);
+        value.set_float(numeric_limits<float>::quiet_NaN());
+      } else {
+        Value::divide(left_value, right_value, value);
+        // If IntegerType::divide returned a float (for division by zero), keep it
+        if (value.attr_type() == AttrType::FLOATS && isnan(value.get_float())) {
+          // Already set to NaN by IntegerType::divide, keep it
+        }
+      }
     } break;
 
     case Type::NEGATIVE: {

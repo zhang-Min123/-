@@ -19,6 +19,7 @@ See the Mulan PSL v2 for more details. */
 #include "storage/db/db.h"
 #include "storage/table/table.h"
 #include "sql/parser/expression_binder.h"
+#include "sql/expr/expression.h"
 
 using namespace std;
 using namespace common;
@@ -87,17 +88,64 @@ RC SelectStmt::create(Db *db, SelectSqlNode &select_sql, Stmt *&stmt)
     default_table = tables[0];
   }
 
-  // create filter statement in `where` statement
+  // separate expression conditions and regular conditions
+  vector<ConditionSqlNode> regular_conditions;
+  vector<unique_ptr<Expression>> expression_conditions;
+  
+  for (ConditionSqlNode &condition : select_sql.conditions) {
+    if (condition.left_is_expr || condition.right_is_expr) {
+      // This is an expression condition, create ComparisonExpr
+      if (condition.left_is_expr && condition.right_is_expr && condition.left_expr && condition.right_expr) {
+        unique_ptr<Expression> left_expr = std::move(condition.left_expr);
+        unique_ptr<Expression> right_expr = std::move(condition.right_expr);
+        
+        // Bind the expressions
+        vector<unique_ptr<Expression>> left_bound;
+        RC rc = expression_binder.bind_expression(left_expr, left_bound);
+        if (OB_FAIL(rc)) {
+          LOG_WARN("bind left expression failed. rc=%s", strrc(rc));
+          return rc;
+        }
+        if (left_bound.size() != 1) {
+          LOG_WARN("invalid left expression binding result");
+          return RC::INVALID_ARGUMENT;
+        }
+        
+        vector<unique_ptr<Expression>> right_bound;
+        rc = expression_binder.bind_expression(right_expr, right_bound);
+        if (OB_FAIL(rc)) {
+          LOG_WARN("bind right expression failed. rc=%s", strrc(rc));
+          return rc;
+        }
+        if (right_bound.size() != 1) {
+          LOG_WARN("invalid right expression binding result");
+          return RC::INVALID_ARGUMENT;
+        }
+        
+        // Create ComparisonExpr
+        ComparisonExpr *cmp_expr = new ComparisonExpr(condition.comp, std::move(left_bound[0]), std::move(right_bound[0]));
+        expression_conditions.emplace_back(cmp_expr);
+      }
+    } else {
+      // This is a regular condition
+      regular_conditions.emplace_back(std::move(condition));
+    }
+  }
+
+  // create filter statement in `where` statement (only for regular conditions)
   FilterStmt *filter_stmt = nullptr;
-  RC          rc          = FilterStmt::create(db,
-      default_table,
-      &table_map,
-      select_sql.conditions.data(),
-      static_cast<int>(select_sql.conditions.size()),
-      filter_stmt);
-  if (rc != RC::SUCCESS) {
-    LOG_WARN("cannot construct filter stmt");
-    return rc;
+  RC          rc          = RC::SUCCESS;
+  if (!regular_conditions.empty()) {
+    rc = FilterStmt::create(db,
+        default_table,
+        &table_map,
+        regular_conditions.data(),
+        static_cast<int>(regular_conditions.size()),
+        filter_stmt);
+    if (rc != RC::SUCCESS) {
+      LOG_WARN("cannot construct filter stmt");
+      return rc;
+    }
   }
 
   // everything alright
@@ -107,6 +155,7 @@ RC SelectStmt::create(Db *db, SelectSqlNode &select_sql, Stmt *&stmt)
   select_stmt->query_expressions_.swap(bound_expressions);
   select_stmt->filter_stmt_ = filter_stmt;
   select_stmt->group_by_.swap(group_by_expressions);
+  select_stmt->expression_conditions_.swap(expression_conditions);
   stmt                      = select_stmt;
   return RC::SUCCESS;
 }

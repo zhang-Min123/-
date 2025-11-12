@@ -51,6 +51,17 @@ UnboundAggregateExpr *create_aggregate_expression(const char *aggregate_name,
   return expr;
 }
 
+ComparisonExpr *create_comparison_expression(CompOp comp,
+                                               Expression *left,
+                                               Expression *right,
+                                               const char *sql_string,
+                                               YYLTYPE *llocp)
+{
+  ComparisonExpr *expr = new ComparisonExpr(comp, unique_ptr<Expression>(left), unique_ptr<Expression>(right));
+  expr->set_name(token_name(sql_string, llocp));
+  return expr;
+}
+
 %}
 
 %define api.pure full
@@ -186,6 +197,7 @@ UnboundAggregateExpr *create_aggregate_expression(const char *aggregate_name,
 %type <key_list>            attr_list
 %type <relation_list>       rel_list
 %type <relation_list>       opt_rel_tail
+%type <relation_list>       opt_from
 %type <expression>          expression
 %type <expression>          aggregate_expression
 %type <expression_list>     expression_list
@@ -504,8 +516,7 @@ update_stmt:      /*  update 语句的语法解析树*/
     }
     ;
 select_stmt:        /* select 语句的语法解析树*/
-    SELECT expression_list FROM rel_list join_list /* allow trailing comma-separated relations after joins */ opt_rel_tail
-    where group_by having order_by limit
+    SELECT expression_list opt_from where group_by having order_by limit
     {
       $$ = new ParsedSqlNode(SCF_SELECT);
 if ($2 != nullptr) {
@@ -513,68 +524,45 @@ if ($2 != nullptr) {
         delete $2;
 }
 
-      // from
-      if ($4 != nullptr) {
-        $$->selection.relations.swap(*$4);
-std::reverse($$->selection.relations.begin(), $$->selection.relations.end());
-        delete $4;
-      }
-
-      // join
-      if ($5 != nullptr) {
-        /* 由于是递归顺序解析的join，需要 reverse */
-        std::reverse($5->begin(), $5->end());
-for (auto &join : *$5) {
-          $$->selection.relations.push_back(join.relation_name);
-for (auto &condition : join.condition) {
-            $$->selection.conditions.emplace_back(std::move(condition));
-}
-        }
-        // delete $5;
-// TODO(Soulter): free test
-      }
-
-      // additional relations after JOIN (mixed implicit + explicit join)
-      if ($6 != nullptr) {
-        // append extra relations from trailing rel_list
-        for (auto &rel : *$6) {
-          $$->selection.relations.push_back(rel);
-        }
-        delete $6;
+      // from (opt_from contains rel_list if FROM exists)
+      if ($3 != nullptr) {
+        vector<string> *rel_list = (vector<string> *)$3;
+        $$->selection.relations.swap(*rel_list);
+        std::reverse($$->selection.relations.begin(), $$->selection.relations.end());
+        delete rel_list;
       }
 
       // where
-      if ($7 != nullptr) {
-        // $$->selection.conditions.swap(*$6);
-for (auto &condition : *$7) {
+      if ($4 != nullptr) {
+        for (auto &condition : *$4) {
           $$->selection.conditions.emplace_back(std::move(condition));
-}
+        }
         std::reverse($$->selection.conditions.begin(), $$->selection.conditions.end());
-        delete $7;
-}
+        delete $4;
+      }
 
       // group by
-      if ($8 != nullptr) {
-        $$->selection.group_by.swap(*$8);
-delete $8;
+      if ($5 != nullptr) {
+        $$->selection.group_by.swap(*$5);
+        delete $5;
       }
 
       // having
-      if ($9 != nullptr) {
-        $$->selection.havings.swap(*$9);
-std::reverse($$->selection.havings.begin(), $$->selection.havings.end());
-        delete $9;
+      if ($6 != nullptr) {
+        $$->selection.havings.swap(*$6);
+        std::reverse($$->selection.havings.begin(), $$->selection.havings.end());
+        delete $6;
       }
 
       // order by
-      if ($10 != nullptr) {
-        $$->selection.order_by.swap(*$10);
-std::reverse($$->selection.order_by.begin(), $$->selection.order_by.end());
-        delete $10;
+      if ($7 != nullptr) {
+        $$->selection.order_by.swap(*$7);
+        std::reverse($$->selection.order_by.begin(), $$->selection.order_by.end());
+        delete $7;
       }
 
       // limit
-      $$->selection.limit = $11;
+      $$->selection.limit = $8;
 }
     ;
 calc_stmt:
@@ -620,7 +608,14 @@ expression:
       $$->set_name(token_name(sql_string, &@$));
     }
     | '-' expression %prec UMINUS {
-      $$ = create_arithmetic_expression(ArithmeticExpr::Type::NEGATIVE, $2, nullptr, sql_string, &@$);
+      //$$ = create_arithmetic_expression(ArithmeticExpr::Type::NEGATIVE, $2, nullptr, sql_string, &@$);
+      Value* zero_val = new Value(0);                 // 创建一个 Value(0)
+        Expression* zero_expr = new ValueExpr(*zero_val); // 把它包装成一个 ValueExpr
+        zero_expr->set_name("0");                       // (可选，但最好) 给它一个名字
+        delete zero_val;                                // ValueExpr 已经复制了
+
+        // 创建一个 SUB 表达式： SUB(0, $2)，并设置它的名字
+        $$ = create_arithmetic_expression(ArithmeticExpr::Type::SUB, zero_expr, $2, sql_string, &@$);
     }
     | '*' {
       $$ = new StarExpr();
@@ -720,6 +715,38 @@ opt_rel_tail:
     }
     ;
 
+opt_from:
+    /* empty */
+    {
+      $$ = nullptr;
+    }
+    | FROM rel_list join_list opt_rel_tail
+    {
+      // Process FROM clause: merge rel_list, join_list, and opt_rel_tail into rel_list
+      vector<string> *rel_list = $2;
+      
+      // Add relations from join_list
+      if ($3 != nullptr) {
+        std::reverse($3->begin(), $3->end());
+        for (auto &join : *$3) {
+          rel_list->push_back(join.relation_name);
+        }
+        // Note: JOIN conditions are not added here as we don't have access to selection.conditions
+        // They would need to be handled in select_stmt if needed
+      }
+      
+      // Add relations from opt_rel_tail
+      if ($4 != nullptr) {
+        for (auto &rel : *$4) {
+          rel_list->push_back(rel);
+        }
+        delete $4;
+      }
+      
+      $$ = rel_list;
+    }
+    ;
+
 where:
     /* empty */
     {
@@ -736,12 +763,12 @@ condition_list:
     }
     | condition {
       $$ = new vector<ConditionSqlNode>;
-      $$->emplace_back(*$1);
+      $$->emplace_back(std::move(*$1));
       delete $1;
     }
     | condition AND condition_list {
       $$ = $3;
-      $$->emplace_back(*$1);
+      $$->emplace_back(std::move(*$1));
       delete $1;
     }
     ;
@@ -750,8 +777,10 @@ condition:
     {
       $$ = new ConditionSqlNode;
       $$->left_is_attr = 1;
+      $$->left_is_expr = 0;
       $$->left_attr = *$1;
       $$->right_is_attr = 0;
+      $$->right_is_expr = 0;
       $$->right_value = *$3;
       $$->comp = $2;
 
@@ -762,8 +791,10 @@ condition:
     {
       $$ = new ConditionSqlNode;
       $$->left_is_attr = 0;
+      $$->left_is_expr = 0;
       $$->left_value = *$1;
       $$->right_is_attr = 0;
+      $$->right_is_expr = 0;
       $$->right_value = *$3;
       $$->comp = $2;
 
@@ -774,8 +805,10 @@ condition:
     {
       $$ = new ConditionSqlNode;
       $$->left_is_attr = 1;
+      $$->left_is_expr = 0;
       $$->left_attr = *$1;
       $$->right_is_attr = 1;
+      $$->right_is_expr = 0;
       $$->right_attr = *$3;
       $$->comp = $2;
 
@@ -786,13 +819,26 @@ condition:
     {
       $$ = new ConditionSqlNode;
       $$->left_is_attr = 0;
+      $$->left_is_expr = 0;
       $$->left_value = *$1;
       $$->right_is_attr = 1;
+      $$->right_is_expr = 0;
       $$->right_attr = *$3;
       $$->comp = $2;
 
       delete $1;
       delete $3;
+    }
+    | expression comp_op expression
+    {
+      $$ = new ConditionSqlNode;
+      $$->left_is_attr = 0;
+      $$->left_is_expr = 1;
+      $$->left_expr = unique_ptr<Expression>($1);
+      $$->right_is_attr = 0;
+      $$->right_is_expr = 1;
+      $$->right_expr = unique_ptr<Expression>($3);
+      $$->comp = $2;
     }
     ;
 

@@ -200,10 +200,16 @@ RC PlainCommunicator::write_result_internal(SessionEvent *event, bool &need_disc
   const TupleSchema &schema   = sql_result->tuple_schema();
   const int          cell_num = schema.cell_num();
 
+  // <--- 修复“空行”问题 1/3：添加一个标志
+  bool header_printed = false; 
+
   for (int i = 0; i < cell_num; i++) {
     const TupleCellSpec &spec  = schema.cell_at(i);
     const char          *alias = spec.alias();
-    if (nullptr != alias || alias[0] != 0) {
+
+    // <--- 修复 FAILURE 崩溃：将 || (或) 改为 && (与)
+    //      旧代码: if (nullptr != alias || alias[0] != 0) { 
+    if (nullptr != alias && alias[0] != 0) {
       if (0 != i) {
         const char *delim = " | ";
 
@@ -222,10 +228,15 @@ RC PlainCommunicator::write_result_internal(SessionEvent *event, bool &need_disc
         sql_result->close();
         return rc;
       }
+      
+      // <--- 修复“空行”问题 2/3：如果打印了表头，就设置标志
+      header_printed = true;
     }
   }
 
-  if (cell_num > 0) {
+  // <--- 修复“空行”问题 3/3：只有在真正打印了表头之后，才打印换行符
+  //      旧代码: if (cell_num > 0) {
+  if (header_printed) {
     char newline = '\n';
 
     rc = writer_->writen(&newline, 1);
