@@ -52,44 +52,82 @@ enum class BplusTreeOperationType
 /**
  * @brief 属性比较(BplusTree)
  * @ingroup BPlusTree
+ * @details 支持单字段和多字段索引的比较
  */
 class AttrComparator
 {
 public:
   void init(AttrType type, int length)
   {
-    attr_type_   = type;
-    attr_length_ = length;
+    attr_types_.clear();
+    attr_lengths_.clear();
+    attr_types_.push_back(type);
+    attr_lengths_.push_back(length);
+    total_length_ = length;
   }
 
-  int attr_length() const { return attr_length_; }
+  void init(const vector<AttrType> &types, const vector<int> &lengths)
+  {
+    attr_types_ = types;
+    attr_lengths_ = lengths;
+    total_length_ = 0;
+    for (int len : lengths) {
+      total_length_ += len;
+    }
+  }
+
+  int attr_length() const { return total_length_; }
+  size_t field_num() const { return attr_types_.size(); }
 
   int operator()(const char *v1, const char *v2) const
   {
-    // TODO: optimized the comparison
-    Value left;
-    left.set_type(attr_type_);
-    left.set_data(v1, attr_length_);
-    Value right;
-    right.set_type(attr_type_);
-    right.set_data(v2, attr_length_);
-    return DataType::type_instance(attr_type_)->compare(left, right);
+    int offset1 = 0;
+    int offset2 = 0;
+    
+    // 逐个字段比较
+    for (size_t i = 0; i < attr_types_.size(); ++i) {
+      AttrType type = attr_types_[i];
+      int len = attr_lengths_[i];
+      
+      Value left;
+      left.set_type(type);
+      left.set_data(v1 + offset1, len);
+      Value right;
+      right.set_type(type);
+      right.set_data(v2 + offset2, len);
+      
+      int result = DataType::type_instance(type)->compare(left, right);
+      if (result != 0) {
+        return result;
+      }
+      
+      offset1 += len;
+      offset2 += len;
+    }
+    
+    return 0;  // 所有字段都相等
   }
 
 private:
-  AttrType attr_type_;
-  int      attr_length_;
+  vector<AttrType> attr_types_;   // 多字段类型
+  vector<int>      attr_lengths_; // 多字段长度
+  int              total_length_;  // 总长度
 };
 
 /**
  * @brief 键值比较(BplusTree)
  * @details BplusTree的键值除了字段属性，还有RID，是为了避免属性值重复而增加的。
+ * 支持单字段和多字段索引的比较。
  * @ingroup BPlusTree
  */
 class KeyComparator
 {
 public:
   void init(AttrType type, int length) { attr_comparator_.init(type, length); }
+  void init(const vector<AttrType> &types, const vector<int> &lengths) 
+  { 
+    attr_comparator_.init(types, lengths); 
+  }
 
   const AttrComparator &attr_comparator() const { return attr_comparator_; }
 
@@ -463,6 +501,13 @@ public:
       int internal_max_size = -1, int leaf_max_size = -1);
   RC create(LogHandler &log_handler, DiskBufferPool &buffer_pool, AttrType attr_type, int attr_length,
       int internal_max_size = -1, int leaf_max_size = -1);
+  // 多字段索引版本
+  RC create(LogHandler &log_handler, BufferPoolManager &bpm, const char *file_name, 
+      const vector<AttrType> &attr_types, const vector<int> &attr_lengths, int total_attr_length,
+      int internal_max_size = -1, int leaf_max_size = -1);
+  RC create(LogHandler &log_handler, DiskBufferPool &buffer_pool,
+      const vector<AttrType> &attr_types, const vector<int> &attr_lengths, int total_attr_length,
+      int internal_max_size = -1, int leaf_max_size = -1);
 
   /**
    * @brief 打开一个B+树
@@ -472,6 +517,11 @@ public:
    */
   RC open(LogHandler &log_handler, BufferPoolManager &bpm, const char *file_name);
   RC open(LogHandler &log_handler, DiskBufferPool &buffer_pool);
+  // 多字段索引版本（需要提供字段类型信息，因为文件头只存储总长度）
+  RC open(LogHandler &log_handler, BufferPoolManager &bpm, const char *file_name,
+      const vector<AttrType> &attr_types, const vector<int> &attr_lengths);
+  RC open(LogHandler &log_handler, DiskBufferPool &buffer_pool,
+      const vector<AttrType> &attr_types, const vector<int> &attr_lengths);
 
   /**
    * 关闭句柄indexHandle对应的索引文件

@@ -159,7 +159,10 @@ const IndexMeta *TableMeta::index(const char *name) const
 const IndexMeta *TableMeta::find_index_by_field(const char *field) const
 {
   for (const IndexMeta &index : indexes_) {
-    if (0 == strcmp(index.field(), field)) {
+    // 支持多字段索引：检查索引的第一个字段是否匹配
+    // 对于多字段索引，如果查询条件匹配第一个字段，可以使用该索引
+    const vector<string> &fields = index.fields();
+    if (!fields.empty() && 0 == strcmp(fields[0].c_str(), field)) {
       return &index;
     }
   }

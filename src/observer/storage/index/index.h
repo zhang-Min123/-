@@ -50,6 +50,14 @@ public:
   {
     return RC::UNSUPPORTED;
   }
+  virtual RC create(Table *table, const char *file_name, const IndexMeta &index_meta, const vector<const FieldMeta *> &field_metas)
+  {
+    return RC::UNSUPPORTED;
+  }
+  virtual RC open(Table *table, const char *file_name, const IndexMeta &index_meta, const vector<const FieldMeta *> &field_metas)
+  {
+    return RC::UNSUPPORTED;
+  }
 
   virtual bool is_vector_index() { return false; }
 
@@ -92,10 +100,12 @@ public:
 
 protected:
   RC init(const IndexMeta &index_meta, const FieldMeta &field_meta);
+  RC init(const IndexMeta &index_meta, const vector<const FieldMeta *> &field_metas);
 
 protected:
-  IndexMeta index_meta_;  ///< 索引的元数据
-  FieldMeta field_meta_;  ///< 当前实现仅考虑一个字段的索引
+  IndexMeta index_meta_;                    ///< 索引的元数据
+  FieldMeta field_meta_;                    ///< 兼容单字段索引，存储第一个字段
+  vector<const FieldMeta *> field_metas_; ///< 所有字段（支持多字段）
 };
 
 /**
