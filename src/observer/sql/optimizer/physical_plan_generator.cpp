@@ -132,11 +132,8 @@ RC PhysicalPlanGenerator::create_plan(TableGetLogicalOperator &table_get_oper, u
   for (auto &expr : predicates) {
     if (expr->type() == ExprType::COMPARISON) {
       auto comparison_expr = static_cast<ComparisonExpr *>(expr.get());
-<<<<<<< HEAD
       // 简单处理，只处理等值(=)和不等值(<>)查询
-=======
       // 简单处理，就找等值查询
->>>>>>> origin/main
       if (comparison_expr->comp() != EQUAL_TO && comparison_expr->comp() != NOT_EQUAL) {
         continue;
       }
